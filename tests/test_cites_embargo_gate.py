@@ -161,6 +161,78 @@ class TestCitesEmbargoGate(unittest.TestCase):
         self.assertFalse(dec_after.allowed)
         self.assertEqual(dec_after.primary_reason, ReasonCode.THERMAL_COLD_SNAP.value)
 
+    def test_weather_gap_adjudicates_per_sku_tolerance(self) -> None:
+        """Forecast gap: tolerant SKUs ship insulated, others held — no blanket stop/insulate."""
+        # SZ-SH forecast ended 2026-12-06T00:00Z; ship one day later => gap.
+        # Assumed envelope from the last known window: [14.5, 22.0].
+        acro = self.skus["CORAL-ACRO-001"]  # tolerance [4.0, 34.0] covers envelope
+        dec_gap, _ = self.gate.evaluate_sku(acro, corridor="SZ-SH", ship_ts="2026-12-07T14:00:00Z")
+        self.assertTrue(dec_gap.allowed)
+        self.assertEqual(dec_gap.primary_reason, ReasonCode.PASS_WITH_INSULATED_PACK.value)
+        self.assertEqual(dec_gap.packing_advisory, ReasonCode.PASS_WITH_INSULATED_PACK.value)
+        self.assertTrue(dec_gap.weather_gap)
+        self.assertEqual(dec_gap.gap_assumed_min_c, 14.5)
+        self.assertEqual(dec_gap.gap_assumed_max_c, 22.0)
+        self.assertIn(ReasonCode.WEATHER_WINDOW_GAP.value, [r.rule_code for r in dec_gap.triggered_rules])
+
+    def test_weather_gap_holds_sku_when_envelope_exceeds_tolerance(self) -> None:
+        """QD-HRB gap after the thaw window: envelope [3.5, 9.8] from nearest report."""
+        zoan = self.skus["CORAL-ZOAN-013"]  # tolerance [1.5, 36.5] covers
+        dec_ok, _ = self.gate.evaluate_sku(zoan, corridor="QD-HRB", ship_ts="2026-12-06T12:00:00Z")
+        self.assertTrue(dec_ok.allowed)
+        self.assertEqual(dec_ok.packing_advisory, ReasonCode.PASS_WITH_INSULATED_PACK.value)
+
+        acro = self.skus["CORAL-ACRO-001"]  # tolerance_min 4.0 > assumed 3.5 => held
+        dec_hold, _ = self.gate.evaluate_sku(acro, corridor="QD-HRB", ship_ts="2026-12-06T12:00:00Z")
+        self.assertFalse(dec_hold.allowed)
+        self.assertEqual(dec_hold.primary_reason, ReasonCode.WEATHER_WINDOW_GAP.value)
+        self.assertEqual(dec_hold.packing_advisory, "DO_NOT_SHIP")
+        self.assertTrue(dec_hold.weather_gap)
+
+    def test_weather_gap_unknown_corridor_falls_back_to_policy_red_lines(self) -> None:
+        """Corridor with zero reports: assumed envelope = [cold_floor_c, heat_ceiling_c]."""
+        zoan = self.skus["CORAL-ZOAN-013"]  # [1.5, 36.5] covers [2.0, 36.0]
+        dec_ok, _ = self.gate.evaluate_sku(zoan, corridor="JP-KY", ship_ts="2026-12-07T08:00:00Z")
+        self.assertTrue(dec_ok.allowed)
+        self.assertEqual(dec_ok.gap_assumed_min_c, 2.0)
+        self.assertEqual(dec_ok.gap_assumed_max_c, 36.0)
+
+        monti = self.skus["CORAL-MONTI-004"]  # tolerance_min 2.5 > 2.0 => held
+        dec_hold, _ = self.gate.evaluate_sku(monti, corridor="JP-KY", ship_ts="2026-12-07T08:00:00Z")
+        self.assertFalse(dec_hold.allowed)
+        self.assertEqual(dec_hold.primary_reason, ReasonCode.WEATHER_WINDOW_GAP.value)
+
+    def test_weather_gap_extreme_neighbor_envelope_holds_all(self) -> None:
+        """Insulated pack cannot cover extreme deltas: heat-wave neighbor holds even hardy soft corals."""
+        zoan = self.skus["CORAL-ZOAN-013"]  # tolerance_max 36.5 < assumed 38.4
+        dec, _ = self.gate.evaluate_sku(zoan, corridor="GZ-TP", ship_ts="2026-12-07T15:00:00Z")
+        self.assertFalse(dec.allowed)
+        self.assertEqual(dec.primary_reason, ReasonCode.WEATHER_WINDOW_GAP.value)
+        self.assertEqual(dec.gap_assumed_max_c, 38.4)
+
+    def test_weather_gap_priority_arbitration_with_cites_revoked(self) -> None:
+        """A revoked permit (P10) still outranks the weather gap hold (P34)."""
+        rico = self.skus["CORAL-RICO-016"]  # permit CITES-ID-2026-REVOKED, tolerance [2.0, 35.5]
+        dec, _ = self.gate.evaluate_sku(rico, corridor="JP-KY", ship_ts="2026-12-07T08:00:00Z")
+        self.assertFalse(dec.allowed)
+        self.assertEqual(dec.primary_reason, ReasonCode.CITES_PERMIT_REVOKED.value)
+        self.assertIsNotNone(dec.conflict_report)
+        assert dec.conflict_report is not None
+        self.assertIn(ReasonCode.WEATHER_WINDOW_GAP.value, dec.conflict_report.superseded_rules)
+
+    def test_batch_report_surfaces_weather_gap_sku_ids(self) -> None:
+        batch = self.gate.evaluate_batch(
+            [self.skus["CORAL-ACRO-001"], self.skus["CORAL-ZOAN-013"]],
+            corridor="SZ-SH",
+            ship_ts="2026-12-07T14:00:00Z",
+        )
+        report = batch.to_dict()
+        self.assertEqual(
+            sorted(report["weather_gap_sku_ids"]),
+            ["CORAL-ACRO-001", "CORAL-ZOAN-013"],
+        )
+        self.assertEqual(batch.passable_sku_ids, ("CORAL-ACRO-001", "CORAL-ZOAN-013"))
+
 
 if __name__ == "__main__":
     unittest.main()

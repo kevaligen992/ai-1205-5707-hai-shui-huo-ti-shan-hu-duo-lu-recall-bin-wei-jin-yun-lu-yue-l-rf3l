@@ -21,6 +21,10 @@ class ReconciliationReceipt:
     shippable_sku_ids: tuple[str, ...]
     embargoed_sku_ids: tuple[str, ...]
     eval_status: str = "UNSCORED"
+    batch_id: str = ""
+    duplicate_batch: bool = False
+    pending_order_ids: tuple[str, ...] = ()
+    weather_gap_sku_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -35,6 +39,10 @@ class ReconciliationReceipt:
             "shippable_sku_ids": list(self.shippable_sku_ids),
             "embargoed_sku_ids": list(self.embargoed_sku_ids),
             "eval_status": self.eval_status,
+            "batch_id": self.batch_id,
+            "duplicate_batch": self.duplicate_batch,
+            "pending_order_ids": list(self.pending_order_ids),
+            "weather_gap_sku_ids": list(self.weather_gap_sku_ids),
         }
 
 
@@ -51,6 +59,7 @@ class JournalEntryRecord:
     embargo_count: int
     created_at: str
     summary: dict[str, Any] = field(default_factory=dict)
+    batch_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -63,6 +72,7 @@ class JournalEntryRecord:
             "embargo_count": self.embargo_count,
             "created_at": self.created_at,
             "summary": self.summary,
+            "batch_id": self.batch_id,
         }
 
 

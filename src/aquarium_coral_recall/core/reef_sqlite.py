@@ -19,6 +19,7 @@ class ReasonCode(str, Enum):
     PASS_LIVE_SHIP = "PASS_LIVE_SHIP"
     PASS_WITH_INSULATED_PACK = "PASS_WITH_INSULATED_PACK"
     PASS_WITH_COLD_PACK = "PASS_WITH_COLD_PACK"
+    WEATHER_WINDOW_GAP = "WEATHER_WINDOW_GAP"
     CITES_PERMIT_REVOKED = "CITES_PERMIT_REVOKED"
     CITES_PERMIT_MISSING = "CITES_PERMIT_MISSING"
     CITES_WINDOW_INACTIVE = "CITES_WINDOW_INACTIVE"
@@ -171,8 +172,45 @@ class ReefSqliteStore:
                     pass_count INTEGER NOT NULL,
                     embargo_count INTEGER NOT NULL,
                     summary_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    batch_id TEXT NOT NULL DEFAULT ''
                 );
+                """
+            )
+            # Lightweight migration for state files created before batch_id existed.
+            journal_cols = {
+                str(row["name"]) for row in conn.execute("PRAGMA table_info(embargo_journal);").fetchall()
+            }
+            if "batch_id" not in journal_cols:
+                conn.execute("ALTER TABLE embargo_journal ADD COLUMN batch_id TEXT NOT NULL DEFAULT '';")
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_embargo_journal_event_batch
+                ON embargo_journal(event_type, batch_id)
+                WHERE batch_id != '';
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pending_shipments (
+                    order_id TEXT PRIMARY KEY,
+                    batch_id TEXT NOT NULL,
+                    sku_id TEXT NOT NULL,
+                    corridor TEXT NOT NULL,
+                    ship_ts TEXT NOT NULL,
+                    policy_version INTEGER NOT NULL,
+                    policy_hash TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    void_reason TEXT,
+                    created_at TEXT NOT NULL,
+                    voided_at TEXT
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_shipments_batch_sku
+                ON pending_shipments(batch_id, sku_id);
                 """
             )
             conn.execute(
@@ -285,6 +323,36 @@ class ReefSqliteStore:
             )
             conn.execute("COMMIT;")
 
+    def find_journal_entry(self, event_type: str, batch_id: str) -> dict[str, Any] | None:
+        """Look up an existing journal entry for idempotent batch replay."""
+        if not batch_id:
+            return None
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT entry_id, event_type, scenario_id, policy_version, policy_hash,
+                       pass_count, embargo_count, summary_json, created_at, batch_id
+                FROM embargo_journal
+                WHERE event_type = ? AND batch_id = ?
+                LIMIT 1;
+                """,
+                (event_type, batch_id),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "entry_id": int(row["entry_id"]),
+                "event_type": str(row["event_type"]),
+                "scenario_id": str(row["scenario_id"]),
+                "policy_version": int(row["policy_version"]),
+                "policy_hash": str(row["policy_hash"]),
+                "pass_count": int(row["pass_count"]),
+                "embargo_count": int(row["embargo_count"]),
+                "summary": json.loads(str(row["summary_json"])),
+                "created_at": str(row["created_at"]),
+                "batch_id": str(row["batch_id"]),
+            }
+
     def append_journal_entry(
         self,
         event_type: str,
@@ -295,18 +363,32 @@ class ReefSqliteStore:
         embargo_count: int,
         summary: dict[str, Any],
         created_at: str,
-    ) -> int:
-        """Append an immutable embargo/recall journal entry and return its row id."""
+        batch_id: str = "",
+    ) -> tuple[int, bool]:
+        """Append an immutable journal entry; idempotent per (event_type, batch_id).
+
+        Returns (entry_id, created). When a non-empty batch_id already has an entry for
+        the same event_type, the existing entry_id is returned with created=False and no
+        new row is written, so batch retries never duplicate interception dockets.
+        """
         payload = json.dumps(summary, ensure_ascii=False, sort_keys=True)
         conn = self.connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
+            if batch_id:
+                existing = conn.execute(
+                    "SELECT entry_id FROM embargo_journal WHERE event_type = ? AND batch_id = ? LIMIT 1;",
+                    (event_type, batch_id),
+                ).fetchone()
+                if existing is not None:
+                    conn.execute("COMMIT;")
+                    return int(existing["entry_id"]), False
             cur = conn.execute(
                 """
                 INSERT INTO embargo_journal (
                     event_type, scenario_id, policy_version, policy_hash,
-                    pass_count, embargo_count, summary_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                    pass_count, embargo_count, summary_json, created_at, batch_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     event_type,
@@ -317,11 +399,110 @@ class ReefSqliteStore:
                     embargo_count,
                     payload,
                     created_at,
+                    batch_id,
                 ),
             )
             entry_id = int(cur.lastrowid or 0)
             conn.execute("COMMIT;")
-            return entry_id
+            return entry_id, True
+        finally:
+            conn.close()
+
+    def register_pending_orders(
+        self,
+        batch_id: str,
+        corridor: str,
+        ship_ts: str,
+        policy_version: int,
+        policy_hash: str,
+        sku_ids: list[str],
+        created_at: str,
+    ) -> list[str]:
+        """Register passable SKUs as pending shipment orders, idempotent per (batch_id, sku_id)."""
+        created: list[str] = []
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            for sku_id in sku_ids:
+                order_id = f"{batch_id}::{sku_id}"
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO pending_shipments (
+                        order_id, batch_id, sku_id, corridor, ship_ts,
+                        policy_version, policy_hash, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?);
+                    """,
+                    (order_id, batch_id, sku_id, corridor, ship_ts, policy_version, policy_hash, created_at),
+                )
+                if cur.rowcount and cur.rowcount > 0:
+                    created.append(order_id)
+            conn.execute("COMMIT;")
+            return created
+        finally:
+            conn.close()
+
+    def list_pending_shipments(
+        self,
+        status: str | None = None,
+        batch_id: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """List pending/voided shipment orders, newest first, with optional filters."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if batch_id:
+            clauses.append("batch_id = ?")
+            params.append(batch_id)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, limit))
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT order_id, batch_id, sku_id, corridor, ship_ts, policy_version,
+                       policy_hash, status, void_reason, created_at, voided_at
+                FROM pending_shipments
+                {where_sql}
+                ORDER BY created_at DESC, order_id ASC
+                LIMIT ?;
+                """,
+                tuple(params),
+            ).fetchall()
+            return [
+                {
+                    "order_id": str(r["order_id"]),
+                    "batch_id": str(r["batch_id"]),
+                    "sku_id": str(r["sku_id"]),
+                    "corridor": str(r["corridor"]),
+                    "ship_ts": str(r["ship_ts"]),
+                    "policy_version": int(r["policy_version"]),
+                    "policy_hash": str(r["policy_hash"]),
+                    "status": str(r["status"]),
+                    "void_reason": r["void_reason"] if r["void_reason"] is None else str(r["void_reason"]),
+                    "created_at": str(r["created_at"]),
+                    "voided_at": r["voided_at"] if r["voided_at"] is None else str(r["voided_at"]),
+                }
+                for r in rows
+            ]
+
+    def void_pending_shipment(self, batch_id: str, sku_id: str, reason: str, voided_at: str) -> bool:
+        """Mark a PENDING order VOIDED with the blocking reason; no-op if already voided."""
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            cur = conn.execute(
+                """
+                UPDATE pending_shipments
+                SET status = 'VOIDED', void_reason = ?, voided_at = ?
+                WHERE batch_id = ? AND sku_id = ? AND status = 'PENDING';
+                """,
+                (reason, voided_at, batch_id, sku_id),
+            )
+            updated = bool(cur.rowcount and cur.rowcount > 0)
+            conn.execute("COMMIT;")
+            return updated
         finally:
             conn.close()
 
@@ -331,7 +512,7 @@ class ReefSqliteStore:
             rows = conn.execute(
                 """
                 SELECT entry_id, event_type, scenario_id, policy_version, policy_hash,
-                       pass_count, embargo_count, summary_json, created_at
+                       pass_count, embargo_count, summary_json, created_at, batch_id
                 FROM embargo_journal
                 ORDER BY entry_id DESC
                 LIMIT ?;
@@ -349,6 +530,7 @@ class ReefSqliteStore:
                     "embargo_count": int(r["embargo_count"]),
                     "summary": json.loads(str(r["summary_json"])),
                     "created_at": str(r["created_at"]),
+                    "batch_id": str(r["batch_id"]),
                 }
                 for r in rows
             ]

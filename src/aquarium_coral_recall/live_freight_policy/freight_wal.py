@@ -58,7 +58,12 @@ def merge_policy_payload(
     weather_corridors: list[dict[str, Any]] | None = None,
     cites_permits: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Produce a validated deep-merged policy dictionary ready for hashing and WAL commit."""
+    """Produce a validated deep-merged policy dictionary ready for hashing and WAL commit.
+
+    Registry merge semantics: incoming weather windows replace only the corridors they
+    mention, and incoming permits replace only their own permit_ids — backfilling one
+    corridor's temperature window never deletes other corridors' embargo windows.
+    """
     merged = deepcopy(base_payload)
     for section_name, patch in (
         ("thermal_embargo", thermal_patch),
@@ -80,23 +85,37 @@ def merge_policy_payload(
         )
 
     if weather_corridors is not None:
+        incoming_corridors = {str(w.get("corridor", "")) for w in weather_corridors}
+        preserved = [
+            w
+            for w in merged.get("weather_corridors", [])
+            if str(w.get("corridor", "")) not in incoming_corridors
+        ]
+        combined_windows = deepcopy(preserved) + deepcopy(weather_corridors)
         validate_half_open_windows(
-            weather_corridors,
+            combined_windows,
             group_key="corridor",
             start_field="start_ts",
             end_field="end_ts",
             id_field="window_id",
         )
-        merged["weather_corridors"] = deepcopy(weather_corridors)
+        merged["weather_corridors"] = combined_windows
 
     if cites_permits is not None:
+        incoming_permit_ids = {str(p.get("permit_id", "")) for p in cites_permits}
+        preserved_permits = [
+            p
+            for p in merged.get("cites_permits", [])
+            if str(p.get("permit_id", "")) not in incoming_permit_ids
+        ]
+        combined_permits = deepcopy(preserved_permits) + deepcopy(cites_permits)
         validate_half_open_windows(
-            cites_permits,
+            combined_permits,
             group_key="permit_id",
             start_field="valid_from",
             end_field="valid_until",
             id_field="permit_id",
         )
-        merged["cites_permits"] = deepcopy(cites_permits)
+        merged["cites_permits"] = combined_permits
 
     return merged

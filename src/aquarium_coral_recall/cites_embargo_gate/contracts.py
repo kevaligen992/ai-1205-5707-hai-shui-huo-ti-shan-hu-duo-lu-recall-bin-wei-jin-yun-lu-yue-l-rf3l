@@ -74,6 +74,7 @@ class EmbargoFilterConfig:
             "CITES_WINDOW_INACTIVE": 20,
             "THERMAL_COLD_SNAP": 30,
             "THERMAL_HEAT_WAVE": 32,
+            "WEATHER_WINDOW_GAP": 34,
             "HARVEST_QUOTA_EXHAUSTED": 40,
             "ORIGIN_QUARANTINE_HOLD": 50,
             "TANK_COMPAT_WARNING": 60,
@@ -149,6 +150,9 @@ class GateDecision:
     conflict_report: RuleConflictReport | None
     matched_window_id: str | None = None
     overlap_flags: tuple[str, ...] = field(default_factory=tuple)
+    weather_gap: bool = False
+    gap_assumed_min_c: float | None = None
+    gap_assumed_max_c: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -161,6 +165,9 @@ class GateDecision:
             "conflict_report": self.conflict_report.to_dict() if self.conflict_report else None,
             "matched_window_id": self.matched_window_id,
             "overlap_flags": list(self.overlap_flags),
+            "weather_gap": self.weather_gap,
+            "gap_assumed_min_c": self.gap_assumed_min_c,
+            "gap_assumed_max_c": self.gap_assumed_max_c,
         }
 
 
@@ -180,6 +187,7 @@ class GateBatchReport:
         return {
             "passable_sku_ids": list(self.passable_sku_ids),
             "embargoed_sku_ids": list(self.embargoed_sku_ids),
+            "weather_gap_sku_ids": [d.sku_id for d in self.decisions if d.weather_gap],
             "policy_hash": self.policy_hash,
             "cache_hits": self.cache_hits,
             "cache_misses": self.cache_misses,

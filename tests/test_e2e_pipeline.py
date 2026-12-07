@@ -14,6 +14,7 @@ import urllib.request
 
 from aquarium_coral_recall.cli import main as cli_main
 from aquarium_coral_recall.core.reef_sqlite import ReasonCode, resolve_state_dir
+from aquarium_coral_recall.live_freight_policy.contracts import PolicyRolloutRequest
 from aquarium_coral_recall.pipeline import CoralRecallPipeline
 from aquarium_coral_recall.server import dispatch_request, serve
 
@@ -141,6 +142,102 @@ class TestE2EPipeline(unittest.TestCase):
         resolved = resolve_state_dir(blocker / "nested_state")
         self.assertTrue(resolved.exists())
         self.assertTrue(resolved.is_dir())
+
+    def test_weather_gap_batch_idempotency_and_rollout_voiding_end_to_end(self) -> None:
+        """温窗断档回执 + 同批重试幂等 + 迟到寒潮窗生效即作废待发单."""
+        tank = {
+            "par_umol": 120.0,
+            "flow_index": 0.35,
+            "alk_dkh": 8.4,
+            "salinity_ppt": 34.6,
+            "calcium_ppm": 420.0,
+            "magnesium_ppm": 1310.0,
+            "nitrate_ppm": 12.0,
+            "temp_c": 25.4,
+        }
+        # SZ-SH forecast expired 2026-12-06T00:00Z => weather window gap at 12-07.
+        first = self.pipeline.run_query(
+            query="纽扣 菇 皮革 软体珊瑚",
+            tank=tank,
+            route_corridor="SZ-SH",
+            ship_ts="2026-12-07T14:00:00Z",
+            scenario_id="SCN-GAP-E2E",
+            batch_id="BATCH-GAP-E2E",
+        )
+        receipt1 = first["reconciliation"]
+        self.assertTrue(receipt1["conservation_ok"])
+        self.assertFalse(receipt1["duplicate_batch"])
+        self.assertGreater(len(receipt1["weather_gap_sku_ids"]), 0)
+        self.assertGreater(len(receipt1["pending_order_ids"]), 0)
+        # Tolerant SKUs still ship (insulated) instead of a blanket stop.
+        self.assertIn("PASS_WITH_INSULATED_PACK", receipt1["reason_histogram"])
+        self.assertGreater(receipt1["pass_count"], 0)
+
+        # Retrying the same batch adds neither docket entries nor pending orders.
+        retry = self.pipeline.run_query(
+            query="纽扣 菇 皮革 软体珊瑚",
+            tank=tank,
+            route_corridor="SZ-SH",
+            ship_ts="2026-12-07T14:00:00Z",
+            scenario_id="SCN-GAP-E2E",
+            batch_id="BATCH-GAP-E2E",
+        )
+        self.assertTrue(retry["reconciliation"]["duplicate_batch"])
+        self.assertEqual(retry["journal_entry_id"], first["journal_entry_id"])
+        summary = self.pipeline.journal.get_audit_summary(limit=20)
+        self.assertEqual(summary.total_entries, 1)
+        self.assertEqual(
+            len(self.pipeline.journal.get_pending_orders(status="PENDING")),
+            len(receipt1["pending_order_ids"]),
+        )
+
+        # A late-arriving cold-snap embargo window takes effect: pending orders void at once.
+        snap = self.pipeline.policy_manager.current_policy()
+        rollout_receipt = self.pipeline.policy_manager.rollout_policy(
+            PolicyRolloutRequest(
+                expected_version=snap.version,
+                edition="2026.12.07-late-coldsnap",
+                updated_by="ops",
+                reason="Late cold-snap embargo record for SZ-SH corridor",
+                weather_corridors=[
+                    {
+                        "window_id": "WX-SZ-SH-LATE-COLD",
+                        "corridor": "SZ-SH",
+                        "start_ts": "2026-12-07T00:00:00Z",
+                        "end_ts": "2026-12-08T00:00:00Z",
+                        "min_route_temp_c": -5.0,
+                        "max_route_temp_c": 1.0,
+                        "advisory": "COLD_SNAP_EMBARGO",
+                    }
+                ],
+            )
+        )
+        self.assertEqual(
+            sorted(o["order_id"] for o in rollout_receipt.voided_pending_orders),
+            sorted(receipt1["pending_order_ids"]),
+        )
+        self.assertTrue(
+            all(o["void_reason"] == "THERMAL_COLD_SNAP" for o in rollout_receipt.voided_pending_orders)
+        )
+        self.assertEqual(self.pipeline.journal.get_pending_orders(status="PENDING"), [])
+
+        # Other corridors' embargo windows were not deleted by the SZ-SH backfill.
+        window_ids = {
+            w["window_id"] for w in self.pipeline.policy_manager.current_policy().payload["weather_corridors"]
+        }
+        self.assertIn("WX-QD-HRB-COLD-MORNING", window_ids)
+        self.assertIn("WX-GZ-TP-HEATWAVE", window_ids)
+
+        # The voided scope is queryable through the HTTP pending-orders route.
+        code, body = dispatch_request(
+            self.pipeline, "GET", "/api/v1/reef/pending-orders?status=VOIDED"
+        )
+        self.assertEqual(code, HTTPStatus.OK)
+        self.assertEqual(body["count"], len(receipt1["pending_order_ids"]))
+        self.assertEqual(
+            {o["batch_id"] for o in body["pending_orders"]},
+            {"BATCH-GAP-E2E"},
+        )
 
 
 if __name__ == "__main__":

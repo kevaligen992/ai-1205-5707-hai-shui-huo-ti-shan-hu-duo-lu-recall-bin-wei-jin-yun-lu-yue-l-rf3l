@@ -7,7 +7,7 @@ from typing import Any
 
 from aquarium_coral_recall.cites_embargo_gate.contracts import GateBatchReport
 from aquarium_coral_recall.coral_rrf_calibrator.contracts import CalibratedPoolResult
-from aquarium_coral_recall.core.reef_sqlite import ReefSqliteStore
+from aquarium_coral_recall.core.reef_sqlite import ReefSqliteStore, resolve_state_dir
 from aquarium_coral_recall.reef_recall_journal.contracts import (
     JournalAuditSummary,
     ReconciliationReceipt,
@@ -34,20 +34,60 @@ class ReefRecallJournalService:
         gate_report: GateBatchReport,
         calibrated: CalibratedPoolResult,
         export_snapshot: bool = True,
+        batch_id: str = "",
+        corridor: str = "",
+        ship_ts: str = "",
     ) -> tuple[int, ReconciliationReceipt, Path | None]:
-        """Reconcile a recall pass, append to SQLite WAL, and optionally export atomic JSON."""
+        """Reconcile a recall pass, append to SQLite WAL, and register pending orders.
+
+        Submissions carrying a batch_id are idempotent: retrying the same batch returns
+        the original journal entry and never adds new interception dockets or pending
+        orders, while distinct batches each keep their own ledger rows.
+        """
+        if batch_id:
+            existing = self._store.find_journal_entry("RECALL_AND_GATE", batch_id)
+            if existing is not None:
+                pending_ids = self._batch_order_ids(batch_id)
+                receipt = build_reconciliation_receipt(
+                    scenario_id=scenario_id,
+                    policy_version=policy_version,
+                    gate_report=gate_report,
+                    calibrated=calibrated,
+                    batch_id=batch_id,
+                    duplicate_batch=True,
+                    pending_order_ids=pending_ids,
+                )
+                snapshot_path = self._existing_snapshot(scenario_id) if export_snapshot else None
+                return int(existing["entry_id"]), receipt, snapshot_path
+
+        pending_ids: tuple[str, ...] = ()
+        if batch_id:
+            self._store.register_pending_orders(
+                batch_id=batch_id,
+                corridor=corridor,
+                ship_ts=ship_ts,
+                policy_version=policy_version,
+                policy_hash=calibrated.policy_hash,
+                sku_ids=list(gate_report.passable_sku_ids),
+                created_at=utc_now_iso(),
+            )
+            pending_ids = self._batch_order_ids(batch_id)
+
         receipt = build_reconciliation_receipt(
             scenario_id=scenario_id,
             policy_version=policy_version,
             gate_report=gate_report,
             calibrated=calibrated,
+            batch_id=batch_id,
+            duplicate_batch=False,
+            pending_order_ids=pending_ids,
         )
         summary_payload: dict[str, Any] = {
             "receipt": receipt.to_dict(),
             "metrics": calibrated.metrics.to_dict() if calibrated.metrics else None,
             "overlap_warnings": list(gate_report.overlap_warnings),
         }
-        entry_id = self._store.append_journal_entry(
+        entry_id, _created = self._store.append_journal_entry(
             event_type="RECALL_AND_GATE",
             scenario_id=scenario_id,
             policy_version=policy_version,
@@ -56,6 +96,7 @@ class ReefRecallJournalService:
             embargo_count=receipt.embargo_count,
             summary=summary_payload,
             created_at=utc_now_iso(),
+            batch_id=batch_id,
         )
         snapshot_path = (
             export_docket_snapshot(receipt, calibrated, export_dir=self._snapshot_dir)
@@ -72,6 +113,7 @@ class ReefRecallJournalService:
         policy_hash: str,
         invalidated_modules: list[str],
         reason: str,
+        voided_pending_orders: tuple[dict[str, Any], ...] = (),
     ) -> int:
         """Record a policy version transition and cache invalidation in the audit journal."""
         now_ts = utc_now_iso()
@@ -83,7 +125,7 @@ class ReefRecallJournalService:
             reason=reason,
             created_at=now_ts,
         )
-        return self._store.append_journal_entry(
+        entry_id, _created = self._store.append_journal_entry(
             event_type="POLICY_ROLLOUT",
             scenario_id=f"POLICY-V{to_version}",
             policy_version=to_version,
@@ -96,11 +138,25 @@ class ReefRecallJournalService:
                 "to_version": to_version,
                 "invalidated_modules": invalidated_modules,
                 "reason": reason,
+                "voided_pending_orders": list(voided_pending_orders),
             },
             created_at=now_ts,
         )
+        return entry_id
 
     def get_audit_summary(self, limit: int = 20) -> JournalAuditSummary:
         """Fetch and summarize recent journal entries from SQLite WAL."""
         rows = self._store.list_journal_entries(limit=limit)
         return summarize_journal_rows(rows)
+
+    def get_pending_orders(self, status: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        """List pending/voided shipment orders for dispatch auditing."""
+        return self._store.list_pending_shipments(status=status, limit=limit)
+
+    def _batch_order_ids(self, batch_id: str) -> tuple[str, ...]:
+        rows = self._store.list_pending_shipments(batch_id=batch_id)
+        return tuple(str(row["order_id"]) for row in rows)
+
+    def _existing_snapshot(self, scenario_id: str) -> Path | None:
+        candidate = resolve_state_dir(self._snapshot_dir) / f"docket_{scenario_id}.json"
+        return candidate if candidate.exists() else None

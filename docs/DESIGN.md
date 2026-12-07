@@ -36,11 +36,17 @@
 | 空集与零正样本安全评测 | 淡水误查或全池被寒潮/CITES 拦截后相关集或候选池为空；直觉处理易导致：`DCG / IDCG` 或 `hits / len(rel)` 发生除零崩溃，或误报 100% 召回 | 显式区分 `EMPTY_RELEVANT_SET`、`ALL_EMBARGOED_EMPTY_POOL` 与 `OK` 三态，安全返回 `0.0` | `src/aquarium_coral_recall/coral_rrf_calibrator/rrf_calibrator.py:179` | `tests/test_coral_rrf_calibrator.py::TestCoralRrfCalibrator::test_empty_relevant_and_embargoed_metrics_safe` |
 | 多路异构分数融合与位置纠偏 | BM25 分数（0..30）与稠密余弦（-1..1）直接相加，高曝光低点击 SKU 霸占前排；直觉处理易导致：单路放大系数支配融合排序，头部曝光位偏置压制尾部高质珊瑚 | 基于严格秩次 RRF 融合 + IPS 逆倾向加权纠偏，单路常数倍缩放不改变融合排名与分数 | `src/aquarium_coral_recall/coral_rrf_calibrator/rrf_calibrator.py:70` | `tests/test_coral_rrf_calibrator.py::TestCoralRrfCalibrator::test_scale_invariant_fusion_and_ips_debiasing` |
 | 版本与参数变更缓存自动失效 | 热更新低温阈值或 BM25 词项权重后下游仍复用旧缓存结果；直觉处理易导致：政策已切换但网关/BM25/校准器返回陈旧命中或过期放行决策 | 每次政策提交生成新 `policy_hash`，`rollout_policy` 同步驱逐并核验下游缓存键，不匹配即重算 | `src/aquarium_coral_recall/live_freight_policy/service.py:105` | `tests/test_live_freight_policy.py::TestLiveFreightPolicy::test_policy_hash_cache_invalidation_propagation` |
+| 气象断报温窗断档裁决 | 走廊在发运时刻无温窗覆盖（断档）；直觉处理易导致：一律停发错过正常班次，或一律改保温包装扛不住极端温差 | 以断档点前后最近已报温窗推保守假定包络（无报文回退政策红线），SKU 温阈覆盖包络才放行并建议保温，否则以 `WEATHER_WINDOW_GAP`(P34) 拦截 | `src/aquarium_coral_recall/cites_embargo_gate/embargo_filter.py:49` | `tests/test_cites_embargo_gate.py::TestCitesEmbargoGate::test_weather_gap_adjudicates_per_sku_tolerance` |
+| 单走廊温窗补报合并 | 补报一条走廊的温窗时整表替换注册表；直觉处理易导致：其他走廊的寒潮/热浪禁运窗被静默误删 | `weather_corridors` 按走廊分组替换、`cites_permits` 按证号替换，引导时以门控注册表种子化政策载荷，合并在全量注册表上校验重叠 | `src/aquarium_coral_recall/live_freight_policy/freight_wal.py:52` | `tests/test_live_freight_policy.py::TestLiveFreightPolicy::test_corridor_backfill_preserves_other_corridors_windows` |
+| 迟到吊销/禁运记录生效 | 许可吊销或寒潮禁运记录迟到，生效前已放行的待发单继续发运；直觉处理易导致：禁运单流出且无法对账 | 政策提交生效后立即用新政策重估全部 `PENDING` 待发单，被拦单随即置 `VOIDED` 并记录原因，作废范围写入发布回执与台账 | `src/aquarium_coral_recall/live_freight_policy/service.py:126` | `tests/test_live_freight_policy.py::TestLiveFreightPolicy::test_late_permit_revocation_voids_affected_pending_orders` |
+| 同批提交重试幂等 | 网络重试导致同一批提交被重复落账；直觉处理易导致：拦截单与待发单重复登记、批次间相互覆盖 | `(event_type, batch_id)` 部分唯一索引 + `(batch_id, sku_id)` 主键幂等写入，同批重试返回原回执，不同批次各留自己的单 | `src/aquarium_coral_recall/core/reef_sqlite.py:356` | `tests/test_reef_recall_journal.py::TestReefRecallJournal::test_batch_retry_adds_no_new_docket_or_pending_orders` |
 
 ## 4. 核心不变式与一致性约束
 
 - **放行与拦截守恒**：任意一次召回与门控流水线中，`total_evaluated == pass_count + embargo_count`，且 `passable_sku_ids ∩ embargoed_sku_ids == ∅`。
 - **概率校准守恒**：非空可活运珊瑚池的 `calibrated_prob` 全部有限非负，且求和等于 `1.0`（误差 `< 1e-6`）。
+- **批次幂等守恒**：同一 `(event_type, batch_id)` 的拦截台账至多一条；同一 `(batch_id, sku_id)` 的待发单至多一行，重试不新增、批次间不串单。
+- **注册表合并守恒**：单次发布仅替换其声明的走廊/证号分组，发布前后其他走廊的禁运窗与其他许可记录逐条保持等价。
 - **只读容器回退**：当工作目录不可写时，`resolve_state_dir` 自动回退至系统临时目录初始化 SQLite WAL 与原子 JSON 拦截单。
 
 ## 5. 运行边界与非目标范围

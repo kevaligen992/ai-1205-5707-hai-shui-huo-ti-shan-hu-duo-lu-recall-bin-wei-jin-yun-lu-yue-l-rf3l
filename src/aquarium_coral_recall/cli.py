@@ -28,6 +28,7 @@ def build_parser() -> argparse.ArgumentParser:
     q_cmd.add_argument("--q", required=True, help="Hobbyist search query (Chinese/English/Latin)")
     q_cmd.add_argument("--corridor", default="SZ-SH", help="Shipping route corridor (e.g. SZ-SH, QD-HRB)")
     q_cmd.add_argument("--ship-ts", default="2026-12-05T14:00:00Z", help="UTC ISO-8601 shipment timestamp")
+    q_cmd.add_argument("--batch-id", default=None, help="Idempotent fulfillment batch key (retries add no new dockets)")
     q_cmd.add_argument("--par", type=float, default=260.0, help="Reef tank PAR (umol/m2/s)")
     q_cmd.add_argument("--flow", type=float, default=0.72, help="Normalized flow index (0..1)")
     q_cmd.add_argument("--alk", type=float, default=8.0, help="Alkalinity in dKH")
@@ -43,6 +44,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     j_cmd = sub.add_parser("journal", help="Inspect recent embargo and policy rollout journal rows")
     j_cmd.add_argument("--limit", type=int, default=10, help="Maximum entries to inspect")
+
+    p_cmd = sub.add_parser("pending-orders", help="Inspect pending/voided live shipment orders")
+    p_cmd.add_argument("--status", default="PENDING", help="PENDING, VOIDED, or ALL")
+    p_cmd.add_argument("--limit", type=int, default=100, help="Maximum orders to inspect")
     return parser
 
 
@@ -77,6 +82,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tank=tank,
             route_corridor=args.corridor,
             ship_ts=args.ship_ts,
+            batch_id=args.batch_id,
         )
     elif args.command == "policy-rollout":
         thermal_patch = {}
@@ -94,6 +100,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         )
         output = receipt.to_dict()
+    elif args.command == "pending-orders":
+        status = None if args.status.strip().upper() == "ALL" else args.status.strip().upper()
+        orders = pipeline.journal.get_pending_orders(status=status, limit=args.limit)
+        output = {"count": len(orders), "pending_orders": orders}
     else:
         output = pipeline.journal.get_audit_summary(limit=args.limit).to_dict()
 

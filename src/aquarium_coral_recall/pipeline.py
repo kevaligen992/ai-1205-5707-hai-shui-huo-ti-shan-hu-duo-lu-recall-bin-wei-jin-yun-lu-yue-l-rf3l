@@ -106,6 +106,7 @@ class CoralRecallPipeline:
             gate_service=self.embargo_gate,
             calibrator_service=self.calibrator,
             journal_service=self.journal,
+            sku_resolver=self.catalog_by_sku.get,
         )
 
     def run_query(
@@ -118,6 +119,7 @@ class CoralRecallPipeline:
         relevant_skus: dict[str, int | float] | None = None,
         eval_k: int = 5,
         record_journal: bool = True,
+        batch_id: str | None = None,
     ) -> dict[str, Any]:
         """Run multi-lane recall, CITES/thermal compliance gate, calibration, and journal logging."""
         policy_snap = self.policy_manager.current_policy()
@@ -127,6 +129,7 @@ class CoralRecallPipeline:
             route_corridor=route_corridor,
             ship_ts=ship_ts,
         )
+        effective_batch = batch_id or scenario_id
         bm25_res = self.bm25_lane.retrieve(intent, policy_hash=policy_snap.policy_hash)
         dense_res = self.dense_lane.retrieve_for_intent(intent)
 
@@ -163,6 +166,9 @@ class CoralRecallPipeline:
                 gate_report=gate_report,
                 calibrated=calibrated,
                 export_snapshot=True,
+                batch_id=effective_batch,
+                corridor=intent.tank.route_corridor,
+                ship_ts=intent.tank.ship_ts,
             )
             journal_entry_id = entry_id
             receipt_dict = receipt.to_dict()
@@ -170,6 +176,7 @@ class CoralRecallPipeline:
 
         return {
             "scenario_id": scenario_id,
+            "batch_id": effective_batch,
             "policy_version": policy_snap.version,
             "policy_hash": policy_snap.policy_hash,
             "intent": intent.to_dict(),

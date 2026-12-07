@@ -122,6 +122,63 @@ class TestReefRecallJournal(unittest.TestCase):
         self.assertEqual(summary.total_entries, 0)
         self.assertEqual(summary.distinct_policy_hashes, ())
 
+    def test_batch_retry_adds_no_new_docket_or_pending_orders(self) -> None:
+        """Retrying the same batch submission is idempotent; separate batches keep their own."""
+        gate, cal = _sample_gate_and_cal("hash_b1")
+        id1, receipt1, _ = self.journal.record_recall_run(
+            "SCN-B1", 1, gate, cal, export_snapshot=False,
+            batch_id="BATCH-1", corridor="SZ-SH", ship_ts="2026-12-05T14:00:00Z",
+        )
+        self.assertFalse(receipt1.duplicate_batch)
+        self.assertEqual(receipt1.pending_order_ids, ("BATCH-1::CORAL-ACRO-001",))
+
+        # Same batch retried: same entry, no new journal row, no new pending orders.
+        id2, receipt2, _ = self.journal.record_recall_run(
+            "SCN-B1", 1, gate, cal, export_snapshot=False,
+            batch_id="BATCH-1", corridor="SZ-SH", ship_ts="2026-12-05T14:00:00Z",
+        )
+        self.assertEqual(id2, id1)
+        self.assertTrue(receipt2.duplicate_batch)
+        self.assertEqual(receipt2.pending_order_ids, receipt1.pending_order_ids)
+        summary = self.journal.get_audit_summary(limit=10)
+        self.assertEqual(summary.total_entries, 1)
+        self.assertEqual(summary.recent_entries[0].batch_id, "BATCH-1")
+        self.assertEqual(len(self.journal.get_pending_orders(status="PENDING")), 1)
+
+        # A separately submitted batch keeps its own docket and pending orders.
+        gate2, cal2 = _sample_gate_and_cal("hash_b2")
+        id3, receipt3, _ = self.journal.record_recall_run(
+            "SCN-B2", 1, gate2, cal2, export_snapshot=False,
+            batch_id="BATCH-2", corridor="HK-SH", ship_ts="2026-12-05T14:00:00Z",
+        )
+        self.assertNotEqual(id3, id1)
+        self.assertFalse(receipt3.duplicate_batch)
+        self.assertEqual(receipt3.pending_order_ids, ("BATCH-2::CORAL-ACRO-001",))
+        summary = self.journal.get_audit_summary(limit=10)
+        self.assertEqual(summary.total_entries, 2)
+        self.assertEqual(len(self.journal.get_pending_orders(status="PENDING")), 2)
+
+    def test_void_pending_shipment_marks_order_with_reason(self) -> None:
+        gate, cal = _sample_gate_and_cal("hash_void")
+        self.journal.record_recall_run(
+            "SCN-VOID", 1, gate, cal, export_snapshot=False,
+            batch_id="BATCH-V", corridor="SZ-SH", ship_ts="2026-12-05T14:00:00Z",
+        )
+        updated = self.store.void_pending_shipment(
+            "BATCH-V", "CORAL-ACRO-001", "CITES_PERMIT_REVOKED", "2026-12-06T00:00:00Z"
+        )
+        self.assertTrue(updated)
+        # Re-voiding is a no-op.
+        self.assertFalse(
+            self.store.void_pending_shipment(
+                "BATCH-V", "CORAL-ACRO-001", "CITES_PERMIT_REVOKED", "2026-12-06T01:00:00Z"
+            )
+        )
+        pendings = self.journal.get_pending_orders(status="VOIDED")
+        self.assertEqual(len(pendings), 1)
+        self.assertEqual(pendings[0]["void_reason"], "CITES_PERMIT_REVOKED")
+        self.assertEqual(self.journal.get_pending_orders(status="PENDING"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

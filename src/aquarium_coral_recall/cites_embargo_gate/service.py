@@ -16,6 +16,7 @@ from aquarium_coral_recall.cites_embargo_gate.embargo_filter import (
     PolicyScopedGateCache,
     RuleEvaluator,
     arbitrate_triggered_rules,
+    eval_weather_gap_rules,
     find_corridor_windows,
 )
 from aquarium_coral_recall.core.reef_sqlite import parse_utc_epoch
@@ -48,6 +49,16 @@ class CitesEmbargoGateService:
     @property
     def cache_size(self) -> int:
         return self._cache.size()
+
+    @property
+    def current_windows(self) -> list[WeatherCorridorWindow]:
+        """Snapshot of the active weather corridor window registry."""
+        return list(self._windows)
+
+    @property
+    def current_permits(self) -> list[CitesPermitRecord]:
+        """Snapshot of the active CITES permit registry."""
+        return list(self._permits.values())
 
     def apply_policy_update(
         self,
@@ -93,12 +104,21 @@ class CitesEmbargoGateService:
         for fn in active_evals:
             rules_pool.extend(fn(sku, self._permits, matched_windows, ship_epoch, self._config))
 
+        gap_envelope: tuple[float, float] | None = None
+        if not matched_windows:
+            # Forecast gap (温窗断档): adjudicate per SKU tolerance instead of blanket-stop.
+            gap_rules, gap_envelope = eval_weather_gap_rules(
+                sku, corridor, ship_ts, ship_epoch, self._windows, self._config
+            )
+            rules_pool.extend(gap_rules)
+
         decision = arbitrate_triggered_rules(
             sku=sku,
             rules=rules_pool,
             matched_windows=matched_windows,
             overlap_flags=overlap_flags,
             config=self._config,
+            gap_envelope=gap_envelope,
         )
         if evaluators_override is None:
             self._cache.put(sku.sku_id, corridor, ship_ts, effective_hash, decision)

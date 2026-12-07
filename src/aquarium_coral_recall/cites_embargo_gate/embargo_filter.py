@@ -46,6 +46,80 @@ def find_corridor_windows(
     return matching, tuple(overlap_flags)
 
 
+def resolve_gap_envelope(
+    windows: list[WeatherCorridorWindow],
+    corridor: str,
+    ship_epoch: float,
+    config: EmbargoFilterConfig,
+) -> tuple[float, float]:
+    """Derive the conservative assumed thermal envelope for a corridor forecast gap.
+
+    Called only when no window covers ship_epoch. The unknown forecast is bounded by the
+    nearest reported window ending at/before ship time and the nearest starting after it;
+    a corridor with no reports at all falls back to the policy red lines.
+    """
+    before: list[tuple[float, str, WeatherCorridorWindow]] = []
+    after: list[tuple[float, str, WeatherCorridorWindow]] = []
+    for win in windows:
+        if win.corridor != corridor:
+            continue
+        end_ep = parse_utc_epoch(win.end_ts)
+        start_ep = parse_utc_epoch(win.start_ts)
+        if end_ep <= ship_epoch:
+            before.append((end_ep, win.window_id, win))
+        elif start_ep > ship_epoch:
+            after.append((start_ep, win.window_id, win))
+
+    nearest_before = max(before, key=lambda item: (item[0], item[1]))[2] if before else None
+    nearest_after = min(after, key=lambda item: (item[0], item[1]))[2] if after else None
+    anchors = [w for w in (nearest_before, nearest_after) if w is not None]
+    assumed_min = min((w.min_route_temp_c for w in anchors), default=config.cold_floor_c)
+    assumed_max = max((w.max_route_temp_c for w in anchors), default=config.heat_ceiling_c)
+    return assumed_min, assumed_max
+
+
+def eval_weather_gap_rules(
+    sku: CoralSkuRecord,
+    corridor: str,
+    ship_ts: str,
+    ship_epoch: float,
+    windows: list[WeatherCorridorWindow],
+    config: EmbargoFilterConfig,
+) -> tuple[list[TriggeredRule], tuple[float, float]]:
+    """Adjudicate a forecast gap per SKU instead of blanket-stop or blanket-insulation.
+
+    A SKU may still ship only if its own thermal tolerance covers the assumed envelope
+    (insulated packaging alone cannot be trusted against extreme deltas); otherwise it is
+    held with the blocking WEATHER_WINDOW_GAP reason.
+    """
+    assumed_min, assumed_max = resolve_gap_envelope(windows, corridor, ship_epoch, config)
+    code = ReasonCode.WEATHER_WINDOW_GAP.value
+    rank = config.priority_ranks.get(code, 34)
+    tolerance = f"[{sku.thermal_tolerance_min_c:.1f}C, {sku.thermal_tolerance_max_c:.1f}C]"
+    envelope = f"[{assumed_min:.1f}C, {assumed_max:.1f}C]"
+    covered = (
+        sku.thermal_tolerance_min_c <= assumed_min
+        and sku.thermal_tolerance_max_c >= assumed_max
+    )
+    if covered:
+        detail = (
+            f"Weather window gap on {corridor} at {ship_ts}; tolerance {tolerance} "
+            f"covers assumed envelope {envelope}, ship with insulated pack"
+        )
+        return [TriggeredRule(rule_code=code, priority_rank=rank, blocking=False, detail=detail)], (
+            assumed_min,
+            assumed_max,
+        )
+    detail = (
+        f"Weather window gap on {corridor} at {ship_ts}; assumed envelope {envelope} "
+        f"exceeds tolerance {tolerance}, insulated pack insufficient"
+    )
+    return [TriggeredRule(rule_code=code, priority_rank=rank, blocking=True, detail=detail)], (
+        assumed_min,
+        assumed_max,
+    )
+
+
 def _eval_cites_permit_rule(
     sku: CoralSkuRecord,
     permits: dict[str, CitesPermitRecord],
@@ -179,6 +253,7 @@ def arbitrate_triggered_rules(
     matched_windows: list[WeatherCorridorWindow],
     overlap_flags: tuple[str, ...],
     config: EmbargoFilterConfig,
+    gap_envelope: tuple[float, float] | None = None,
 ) -> GateDecision:
     """Resolve multiple simultaneous rules by explicit numeric priority rank (order-invariant)."""
     sorted_rules = sorted(rules, key=lambda r: (r.priority_rank, r.rule_code, r.detail))
@@ -192,10 +267,15 @@ def arbitrate_triggered_rules(
             packing = ReasonCode.PASS_WITH_INSULATED_PACK.value
         elif route_max > config.require_cold_pack_above_c:
             packing = ReasonCode.PASS_WITH_COLD_PACK.value
+    elif gap_envelope is not None:
+        # Forecast gap: cleared SKUs still ship, but prudently insulated.
+        packing = ReasonCode.PASS_WITH_INSULATED_PACK.value
 
     win_id = matched_windows[0].window_id if len(matched_windows) == 1 else (
         "+".join(sorted(w.window_id for w in matched_windows)) if matched_windows else None
     )
+    gap_min = gap_envelope[0] if gap_envelope is not None else None
+    gap_max = gap_envelope[1] if gap_envelope is not None else None
 
     if not blocking_rules:
         return GateDecision(
@@ -208,6 +288,9 @@ def arbitrate_triggered_rules(
             conflict_report=None,
             matched_window_id=win_id,
             overlap_flags=overlap_flags,
+            weather_gap=gap_envelope is not None,
+            gap_assumed_min_c=gap_min,
+            gap_assumed_max_c=gap_max,
         )
 
     winner = blocking_rules[0]
@@ -234,6 +317,9 @@ def arbitrate_triggered_rules(
         conflict_report=conflict,
         matched_window_id=win_id,
         overlap_flags=overlap_flags,
+        weather_gap=gap_envelope is not None,
+        gap_assumed_min_c=gap_min,
+        gap_assumed_max_c=gap_max,
     )
 
 

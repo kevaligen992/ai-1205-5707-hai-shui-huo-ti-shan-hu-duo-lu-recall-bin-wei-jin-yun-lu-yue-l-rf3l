@@ -23,14 +23,14 @@
 │   ├── tank_compat_dense/                # M3: 11 维缸体水化稠密向量分桶 ANN 与稳定 Softmax
 │   ├── cites_embargo_gate/               # M4: CITES 许可、半开温窗（<2C/>36C）与优先级裁决
 │   ├── coral_rrf_calibrator/             # M5: 尺度不变 RRF + IPS 纠偏、LogSumExp 校准与安全指标
-│   ├── live_freight_policy/              # M6: WAL 乐观锁政策发布与跨模块缓存失效联动
-│   ├── reef_recall_journal/              # M7: 放行/拦截守恒审计台账与原子拦截单导出
+│   ├── live_freight_policy/              # M6: WAL 乐观锁政策发布、走廊级温窗合并与待发单作废联动
+│   ├── reef_recall_journal/              # M7: 放行/拦截守恒审计台账、批次幂等与原子拦截单导出
 │   ├── pipeline.py                       # 顶层流水线编排
-│   ├── cli.py                            # CLI 入口（demo / degraded / query / policy-rollout / journal）
+│   ├── cli.py                            # CLI 入口（demo / degraded / query / policy-rollout / journal / pending-orders）
 │   └── server.py                         # 标准库 ThreadingHTTPServer 与纯函数路由器
 ├── docs/
 │   └── SPEC.md                           # 数学公式、DAG 边界与接口契约
-└── tests/                                # 8 个独立 unittest 测试文件（49 个测试用例）
+└── tests/                                # 8 个独立 unittest 测试文件（62 个测试用例）
 ```
 
 ## 快速运行
@@ -56,6 +56,14 @@ PYTHONPATH=src python3 -m aquarium_coral_recall.cli query \
   --corridor SZ-SH \
   --ship-ts 2026-12-05T14:00:00Z \
   --par 350 --salinity 35.0
+
+# 温窗断档（气象断报）批次提交：同批重试不新增拦截单
+PYTHONPATH=src python3 -m aquarium_coral_recall.cli query \
+  --q "纽扣 皮革 软体" --corridor SZ-SH \
+  --ship-ts 2026-12-07T14:00:00Z --batch-id BATCH-1207-01
+
+# 查看待发/已作废活运单（迟到禁运生效即作废）
+PYTHONPATH=src python3 -m aquarium_coral_recall.cli pending-orders --status ALL
 ```
 
 ### 3. 启动标准库 HTTP API 服务（宿主机端口 `18607`）

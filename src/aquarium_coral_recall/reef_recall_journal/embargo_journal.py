@@ -27,6 +27,9 @@ def build_reconciliation_receipt(
     policy_version: int,
     gate_report: GateBatchReport,
     calibrated: CalibratedPoolResult,
+    batch_id: str = "",
+    duplicate_batch: bool = False,
+    pending_order_ids: tuple[str, ...] = (),
 ) -> ReconciliationReceipt:
     """Construct a reconciled ledger receipt and verify pass+embargo conservation."""
     histogram: Counter[str] = Counter()
@@ -38,6 +41,7 @@ def build_reconciliation_receipt(
     embargo_cnt = len(gate_report.embargoed_sku_ids)
     overlap_free = len(set(gate_report.passable_sku_ids) & set(gate_report.embargoed_sku_ids)) == 0
     conservation_ok = (total_eval == pass_cnt + embargo_cnt) and overlap_free
+    gap_sku_ids = tuple(dec.sku_id for dec in gate_report.decisions if dec.weather_gap)
 
     eval_status = calibrated.metrics.status if calibrated.metrics is not None else "UNSCORED"
     return ReconciliationReceipt(
@@ -52,6 +56,10 @@ def build_reconciliation_receipt(
         shippable_sku_ids=tuple(c.sku_id for c in calibrated.shippable_pool),
         embargoed_sku_ids=gate_report.embargoed_sku_ids,
         eval_status=eval_status,
+        batch_id=batch_id,
+        duplicate_batch=duplicate_batch,
+        pending_order_ids=tuple(pending_order_ids),
+        weather_gap_sku_ids=gap_sku_ids,
     )
 
 
@@ -74,6 +82,7 @@ def summarize_journal_rows(rows: list[dict[str, Any]]) -> JournalAuditSummary:
             embargo_count=int(row["embargo_count"]),
             created_at=str(row["created_at"]),
             summary=dict(row.get("summary", {})),
+            batch_id=str(row.get("batch_id", "")),
         )
         records.append(rec)
         total_pass += rec.pass_count

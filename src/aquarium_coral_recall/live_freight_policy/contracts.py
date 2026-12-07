@@ -56,6 +56,8 @@ class PolicyRolloutReceipt:
     invalidated_modules: tuple[str, ...]
     journal_entry_id: int | None
     updated_at: str
+    voided_pending_orders: tuple[dict[str, Any], ...] = ()
+    rechecked_pending_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -67,4 +69,6 @@ class PolicyRolloutReceipt:
             "invalidated_modules": list(self.invalidated_modules),
             "journal_entry_id": self.journal_entry_id,
             "updated_at": self.updated_at,
+            "voided_pending_orders": list(self.voided_pending_orders),
+            "rechecked_pending_count": self.rechecked_pending_count,
         }

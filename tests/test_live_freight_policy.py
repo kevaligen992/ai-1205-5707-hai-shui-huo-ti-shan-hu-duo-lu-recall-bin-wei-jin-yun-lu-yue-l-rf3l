@@ -61,6 +61,7 @@ class TestLiveFreightPolicy(unittest.TestCase):
             gate_service=self.gate,
             calibrator_service=self.calibrator,
             journal_service=self.journal,
+            sku_resolver={item.sku_id: item for item in self.catalog}.get,
         )
 
     def tearDown(self) -> None:
@@ -232,6 +233,179 @@ class TestLiveFreightPolicy(unittest.TestCase):
         snap = reopened_svc.current_policy()
         self.assertEqual(snap.version, 2)
         self.assertEqual(snap.edition, "2026.12.09-persisted")
+
+    def test_corridor_backfill_preserves_other_corridors_windows(self) -> None:
+        """Backfilling one corridor's window must not delete other corridors' embargo windows."""
+        v1 = self.policy_svc.current_policy()
+        backfill = [
+            {
+                "window_id": "WX-SZ-SH-1207",
+                "corridor": "SZ-SH",
+                "start_ts": "2026-12-07T00:00:00Z",
+                "end_ts": "2026-12-08T00:00:00Z",
+                "min_route_temp_c": 10.0,
+                "max_route_temp_c": 18.0,
+                "advisory": "INSULATED_PACK",
+            }
+        ]
+        receipt = self.policy_svc.rollout_policy(
+            PolicyRolloutRequest(
+                expected_version=v1.version,
+                edition="2026.12.07-backfill",
+                updated_by="ops",
+                reason="Backfill SZ-SH forecast for 12-07",
+                weather_corridors=backfill,
+            )
+        )
+        self.assertEqual(receipt.to_version, 2)
+        payload = self.policy_svc.current_policy().payload
+        window_ids = {w["window_id"] for w in payload["weather_corridors"]}
+        # New corridor window present; other corridors' embargo windows untouched.
+        self.assertIn("WX-SZ-SH-1207", window_ids)
+        self.assertIn("WX-QD-HRB-COLD-MORNING", window_ids)
+        self.assertIn("WX-QD-HRB-AFTERNOON-THAW", window_ids)
+        self.assertIn("WX-GZ-TP-HEATWAVE", window_ids)
+        self.assertIn("WX-HK-SH-MILD", window_ids)
+        # The submitted corridor's own previous window was replaced (corridor-scoped merge).
+        self.assertNotIn("WX-SZ-SH-NORMAL", window_ids)
+
+        # Gate still enforces the preserved QD-HRB cold-snap embargo window.
+        zoan = next(s for s in self.catalog if s.sku_id == "CORAL-ZOAN-013")
+        dec, _ = self.gate.evaluate_sku(zoan, corridor="QD-HRB", ship_ts="2026-12-05T08:00:00Z")
+        self.assertFalse(dec.allowed)
+        self.assertEqual(dec.primary_reason, "THERMAL_COLD_SNAP")
+
+    def test_permit_revocation_upsert_preserves_other_permits(self) -> None:
+        """A late-arriving revocation replaces only its own permit_id record."""
+        v1 = self.policy_svc.current_policy()
+        revoked = [
+            {
+                "permit_id": "CITES-ID-2026-8801",
+                "origin_region": "Indonesia-Mariculture",
+                "appendix": "II",
+                "status": "REVOKED",
+                "valid_from": "2026-01-01T00:00:00Z",
+                "valid_until": "2027-01-01T00:00:00Z",
+                "quota_cap": 200,
+            }
+        ]
+        self.policy_svc.rollout_policy(
+            PolicyRolloutRequest(
+                expected_version=v1.version,
+                edition="2026.12.06-revoke",
+                updated_by="compliance",
+                reason="Late-arriving CITES revocation notice",
+                cites_permits=revoked,
+            )
+        )
+        permits = self.policy_svc.current_policy().payload["cites_permits"]
+        by_id = {p["permit_id"]: p for p in permits}
+        self.assertEqual(by_id["CITES-ID-2026-8801"]["status"], "REVOKED")
+        # All sibling permits survive the upsert.
+        for kept in (
+            "CITES-AU-2026-4102",
+            "CITES-FJ-2026-1099",
+            "CITES-HK-2026-3004",
+            "CITES-RS-2026-0091",
+            "CITES-AU-2026-EXPIRED",
+            "CITES-ID-2026-REVOKED",
+        ):
+            self.assertIn(kept, by_id)
+
+    def test_late_permit_revocation_voids_affected_pending_orders(self) -> None:
+        """Once a late revocation takes effect, affected pending orders are voided at once."""
+        self.store.register_pending_orders(
+            batch_id="BATCH-LATE",
+            corridor="SZ-SH",
+            ship_ts="2026-12-05T14:00:00Z",
+            policy_version=1,
+            policy_hash="h",
+            sku_ids=["CORAL-ACRO-001", "CORAL-MONTI-004"],
+            created_at="2026-12-05T14:05:00Z",
+        )
+        v1 = self.policy_svc.current_policy()
+        revoked = [
+            {
+                "permit_id": "CITES-ID-2026-8801",
+                "origin_region": "Indonesia-Mariculture",
+                "appendix": "II",
+                "status": "REVOKED",
+                "valid_from": "2026-01-01T00:00:00Z",
+                "valid_until": "2027-01-01T00:00:00Z",
+                "quota_cap": 200,
+            }
+        ]
+        receipt = self.policy_svc.rollout_policy(
+            PolicyRolloutRequest(
+                expected_version=v1.version,
+                edition="2026.12.06-revoke",
+                updated_by="compliance",
+                reason="Late-arriving CITES revocation notice",
+                cites_permits=revoked,
+            )
+        )
+        # Receipt reports the voided scope: only the SKU riding the revoked permit.
+        self.assertEqual(receipt.rechecked_pending_count, 2)
+        self.assertEqual(len(receipt.voided_pending_orders), 1)
+        voided = receipt.voided_pending_orders[0]
+        self.assertEqual(voided["sku_id"], "CORAL-ACRO-001")
+        self.assertEqual(voided["batch_id"], "BATCH-LATE")
+        self.assertEqual(voided["void_reason"], "CITES_PERMIT_REVOKED")
+
+        remaining = self.store.list_pending_shipments(status="PENDING")
+        self.assertEqual([o["sku_id"] for o in remaining], ["CORAL-MONTI-004"])
+        voided_rows = self.store.list_pending_shipments(status="VOIDED")
+        self.assertEqual(voided_rows[0]["void_reason"], "CITES_PERMIT_REVOKED")
+
+        # The rollout journal entry carries the same voided scope for audit.
+        entries = self.store.list_journal_entries(limit=5)
+        rollout_entry = next(e for e in entries if e["event_type"] == "POLICY_ROLLOUT")
+        self.assertEqual(
+            [o["sku_id"] for o in rollout_entry["summary"]["voided_pending_orders"]],
+            ["CORAL-ACRO-001"],
+        )
+
+    def test_late_cold_snap_window_voids_affected_pending_orders(self) -> None:
+        """A late cold-snap embargo window voids pending orders on that corridor only."""
+        self.store.register_pending_orders(
+            batch_id="BATCH-COLD",
+            corridor="SZ-SH",
+            ship_ts="2026-12-07T14:00:00Z",
+            policy_version=1,
+            policy_hash="h",
+            sku_ids=["CORAL-ZOAN-013"],
+            created_at="2026-12-06T09:00:00Z",
+        )
+        v1 = self.policy_svc.current_policy()
+        cold_snap = [
+            {
+                "window_id": "WX-SZ-SH-LATE-COLD",
+                "corridor": "SZ-SH",
+                "start_ts": "2026-12-07T00:00:00Z",
+                "end_ts": "2026-12-08T00:00:00Z",
+                "min_route_temp_c": -5.0,
+                "max_route_temp_c": 1.0,
+                "advisory": "COLD_SNAP_EMBARGO",
+            }
+        ]
+        receipt = self.policy_svc.rollout_policy(
+            PolicyRolloutRequest(
+                expected_version=v1.version,
+                edition="2026.12.07-coldsnap",
+                updated_by="ops",
+                reason="Late cold-snap embargo record for SZ-SH",
+                weather_corridors=cold_snap,
+            )
+        )
+        self.assertEqual(len(receipt.voided_pending_orders), 1)
+        self.assertEqual(receipt.voided_pending_orders[0]["sku_id"], "CORAL-ZOAN-013")
+        self.assertEqual(receipt.voided_pending_orders[0]["void_reason"], "THERMAL_COLD_SNAP")
+        self.assertEqual(self.store.list_pending_shipments(status="PENDING"), [])
+
+        # Other corridors' embargo windows survive the corridor-scoped backfill.
+        window_ids = {w["window_id"] for w in self.policy_svc.current_policy().payload["weather_corridors"]}
+        self.assertIn("WX-QD-HRB-COLD-MORNING", window_ids)
+        self.assertIn("WX-GZ-TP-HEATWAVE", window_ids)
 
 
 if __name__ == "__main__":

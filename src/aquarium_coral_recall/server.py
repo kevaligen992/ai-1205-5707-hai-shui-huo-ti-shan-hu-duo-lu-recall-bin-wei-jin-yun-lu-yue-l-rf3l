@@ -22,6 +22,7 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/routes", "summary": "List available API routes"},
     {"method": "GET", "path": "/api/v1/reef/policy", "summary": "Inspect active SQLite WAL policy edition"},
     {"method": "GET", "path": "/api/v1/reef/journal", "summary": "Query embargo and policy rollout journal"},
+    {"method": "GET", "path": "/api/v1/reef/pending-orders", "summary": "List pending/voided live shipment orders"},
     {"method": "POST", "path": "/api/v1/reef/recall", "summary": "Run multi-lane coral recall and CITES/thermal gate"},
     {"method": "POST", "path": "/api/v1/reef/policy/rollout", "summary": "Commit optimistic-locked policy rollout"},
     {"method": "POST", "path": "/api/v1/reef/demo", "summary": "Execute standard reef demo scenario suite"},
@@ -63,6 +64,14 @@ def dispatch_request(
             limit = max(1, min(100, int(limit_raw)))
             return HTTPStatus.OK, pipeline.journal.get_audit_summary(limit=limit).to_dict()
 
+        if method == "GET" and path == "/api/v1/reef/pending-orders":
+            limit_raw = query_params.get("limit", ["200"])[0]
+            limit = max(1, min(500, int(limit_raw)))
+            status_raw = query_params.get("status", ["PENDING"])[0].strip().upper()
+            status = None if status_raw in ("", "ALL") else status_raw
+            orders = pipeline.journal.get_pending_orders(status=status, limit=limit)
+            return HTTPStatus.OK, {"count": len(orders), "pending_orders": orders}
+
         if method == "POST" and path == "/api/v1/reef/recall":
             if "query" not in body or "tank" not in body:
                 raise InvalidCoralInputError("POST /api/v1/reef/recall requires 'query' and 'tank' fields")
@@ -75,6 +84,7 @@ def dispatch_request(
                 relevant_skus=body.get("relevant_skus"),
                 eval_k=int(body.get("eval_k", 5)),
                 record_journal=bool(body.get("record_journal", True)),
+                batch_id=(str(body["batch_id"]) if body.get("batch_id") is not None else None),
             )
             return HTTPStatus.OK, result
 
